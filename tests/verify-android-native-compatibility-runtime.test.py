@@ -15,7 +15,7 @@ SCRIPT = HERE.parent/'scripts/verify-android-native-compatibility-runtime.py'
 class RuntimeHarness(unittest.TestCase):
     def test_runtime_bootstraps_pinned_node_and_verified_hardened_java_before_tools(self):
         root = HERE.parent
-        workflow = (root/'.github/workflows/verify-final-android-runtime.yml').read_text()
+        workflow = (root/'.github/workflows/verify-private-android-runtime.yml').read_text()
         node_setup = 'uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1'
         self.assertIn(node_setup, workflow, 'Runtime tools require the project pinned Node bootstrap')
         setup = workflow.index(node_setup)
@@ -37,7 +37,7 @@ class RuntimeHarness(unittest.TestCase):
         signing = root/'scripts/local-signing/sign-validation.mjs'
         self.assertIn('Build tools 36.0.0 required', signing.read_text())
         wrapper = (root/'scripts/verify-android-native-compatibility-runtime.sh').read_text()
-        workflow = (root/'.github/workflows/verify-final-android-runtime.yml').read_text()
+        workflow = (root/'.github/workflows/verify-private-android-runtime.yml').read_text()
         self.assertIn('--build-tools "$ANDROID_HOME/build-tools/36.0.0"', wrapper)
         self.assertNotIn('37.0.0', wrapper)
         self.assertIn('run: python3 -B scripts/install-runtime-android-build-tools.py', workflow)
@@ -51,7 +51,7 @@ class RuntimeHarness(unittest.TestCase):
         env = dict(GITHUB_ACTIONS='true', GITHUB_EVENT_NAME='workflow_dispatch',
                    GITHUB_REPOSITORY='Hatsunama/Caption-Studio', GITHUB_REPOSITORY_OWNER='Hatsunama',
                    GITHUB_ACTOR='Hatsunama', GITHUB_TRIGGERING_ACTOR='Hatsunama', GITHUB_REF='refs/heads/main',
-                   GITHUB_WORKFLOW_REF='Hatsunama/Caption-Studio/.github/workflows/verify-final-android-runtime.yml@refs/heads/main')
+                   GITHUB_WORKFLOW_REF='Hatsunama/Caption-Studio/.github/workflows/verify-private-android-runtime.yml@refs/heads/main')
         self.m.assert_context(env)
         for k in env:
             with self.subTest(k=k), self.assertRaises(ValueError): self.m.assert_context({**env, k: 'other'})
@@ -135,3 +135,4 @@ class RuntimeHarness(unittest.TestCase):
 
 
 if __name__ == '__main__': unittest.main()
+

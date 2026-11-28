@@ -37,7 +37,7 @@ class Diagnostics(unittest.TestCase):
             GITHUB_REPOSITORY=self.m.REPO, GITHUB_REPOSITORY_OWNER='Hatsunama',
             GITHUB_ACTOR='Hatsunama', GITHUB_TRIGGERING_ACTOR='Hatsunama',
             GITHUB_REF='refs/heads/main', GITHUB_SHA='b'*40,
-            GITHUB_WORKFLOW_REF=self.m.REPO+'/.github/workflows/verify-final-android-runtime.yml@refs/heads/main',
+            GITHUB_WORKFLOW_REF=self.m.REPO+'/.github/workflows/verify-private-android-runtime.yml@refs/heads/main',
             GH_TOKEN=SECRET, RELEASE_ID='123', EXPECTED_SOURCE_COMMIT='a'*40)
         self.release = dict(id=123, draft=True, author={'login':'Hatsunama'},
                             target_commitish='a'*40, assets=[])
@@ -189,7 +189,7 @@ class Diagnostics(unittest.TestCase):
                 redirect.redirect_request(req, None, 302, LEAK, {}, url)
 
     def test_workflow_download_writes_scoped_evidence_and_stays_readonly(self):
-        workflow = (HERE.parent/'.github/workflows/verify-final-android-runtime.yml').read_text()
+        workflow = (HERE.parent/'.github/workflows/verify-private-android-runtime.yml').read_text()
         command = next(l for l in workflow.splitlines() if 'runtime.py download --directory' in l)
         self.assertIn('--evidence evidence/final-runtime', command)
         runtime = workflow.split('  runtime:', 1)[1]
@@ -271,7 +271,7 @@ class Diagnostics(unittest.TestCase):
                 self.m.validate_public_source(dict(expected_source_commit='a'*40, source_tree='c'*40))
 
     def test_prepare_job_has_no_emulator_and_runtime_has_only_read_permissions(self):
-        workflow = (HERE.parent/'.github/workflows/verify-final-android-runtime.yml').read_text()
+        workflow = (HERE.parent/'.github/workflows/verify-private-android-runtime.yml').read_text()
         self.assertIn('  prepare:', workflow)
         prepare, runtime = workflow.split('  prepare:',1)[1].split('  runtime:',1)
         self.assertIn('contents: write', prepare)
@@ -293,37 +293,19 @@ class Diagnostics(unittest.TestCase):
             self.assertIn("github.ref == 'refs/heads/main'", job)
 
     def test_receive_uses_only_same_run_fixed_name_and_rechecks_public_source(self):
-        root, request = self.imported_fixture()
-        self.env.update(GITHUB_RUN_ID='456', GITHUB_RUN_ATTEMPT='2', PREPARE_ARTIFACT_ID='789',
-                        PREPARE_ARTIFACT_NAME='final-signed-inputs-456-2')
-        artifact = dict(id=789, name='final-signed-inputs-456-2', expired=False,
-                        workflow_run=dict(id=456, head_sha='b'*40))
-        def downloaded(args, **kwargs):
-            self.assertEqual([str(a) for a in args], ['gh','run','download','456',
-                '--repo',self.m.REPO,'--name','final-signed-inputs-456-2',
-                '--dir',str(self.root/'received')])
-            self.assertEqual(kwargs['stage'], self.m.Stage.TRANSFER)
-            for item in root.iterdir():
-                (self.root/'received'/item.name).write_bytes(item.read_bytes())
-        with patch.dict(os.environ, self.env, clear=True), \
-             patch.object(self.m, 'http_open', side_effect=[Response(json.dumps(artifact).encode()),
-                 self.metadata()[1], self.metadata()[2]]) as opened, \
-             patch.object(self.m, 'run', side_effect=downloaded) as fetched:
-            self.m.receive(self.root/'received')
-            self.assertEqual(opened.call_count, 3)
-            fetched.assert_called_once()
+        self.receive_case('final-encrypted-inputs-456-2')
         for changed in (dict(id=790), dict(name='foreign'), dict(expired=True),
                         dict(workflow_run=dict(id=457, head_sha='b'*40)),
                         dict(workflow_run=dict(id=456, head_sha='c'*40))):
-            with self.subTest(changed=changed), patch.dict(os.environ, self.env, clear=True), \
-                 patch.object(self.m, 'http_open', return_value=Response(json.dumps({**artifact,**changed}).encode())), \
-                 patch.object(self.m, 'run') as fetched:
-                with self.assertRaises(self.m.RuntimeFailure): self.m.receive(self.root/'unused')
-                fetched.assert_not_called()
+            import shutil
+            for folder in ('imported', 'received'):
+                if (self.root/folder).exists(): shutil.rmtree(self.root/folder)
+            with self.subTest(changed=changed), self.assertRaises(self.m.RuntimeFailure):
+                self.receive_case('final-encrypted-inputs-456-2', changes=changed)
 
     def test_receive_failure_gets_scoped_sanitized_evidence(self):
         self.env.update(GITHUB_RUN_ID='456', GITHUB_RUN_ATTEMPT='2', PREPARE_ARTIFACT_ID='789',
-                        PREPARE_ARTIFACT_NAME='final-signed-inputs-456-2')
+                        PREPARE_ARTIFACT_NAME='final-encrypted-inputs-456-2', FINAL_RUNTIME_TRANSFER_KEY='12'*32)
         record, _, _ = self.invoke([self.http_error(403)], mode='receive')
         self.assertEqual((record['stage'],record['httpStatus']), ('artifact_metadata',403))
 
@@ -392,16 +374,22 @@ class Diagnostics(unittest.TestCase):
     def receive_case(self, name, current='2', changes=None, mutation=None):
         root, request = self.imported_fixture()
         self.env.update(GITHUB_RUN_ID='456', GITHUB_RUN_ATTEMPT=current,
-                        PREPARE_ARTIFACT_ID='789', PREPARE_ARTIFACT_NAME=name)
+                        PREPARE_ARTIFACT_ID='789', PREPARE_ARTIFACT_NAME=name, FINAL_RUNTIME_TRANSFER_KEY='12'*32)
         artifact = dict(id=789, name=name, expired=False,
                         workflow_run=dict(id=456, head_sha='b'*40))
         artifact.update(changes or {})
+        with patch.dict(os.environ, self.env, clear=True):
+            context = self.m.transfer_context(self.m.workflow_request(), name.rsplit('-', 1)[1])
+        if mutation: mutation(root, request)
+        envelope = self.root/('fixture-'+str(__import__('uuid').uuid4())+'.gpg')
+        self.m.private_transfer().seal(root, envelope, context, '12'*32,
+                                      tuple(item.name for item in root.iterdir()))
         def downloaded(args, **kwargs):
-            self.assertEqual([str(a) for a in args], ['gh','run','download','456',
-                '--repo',self.m.REPO,'--name',name,'--dir',str(self.root/'received')])
-            for item in root.iterdir():
-                (self.root/'received'/item.name).write_bytes(item.read_bytes())
-            if mutation: mutation(self.root/'received', request)
+            strings = [str(a) for a in args]
+            self.assertEqual(strings[:8], ['gh','run','download','456','--repo',self.m.REPO,'--name',name])
+            destination = Path(strings[strings.index('--dir')+1])
+            (destination/self.m.TRANSFER_FILE).write_bytes(envelope.read_bytes())
+            self.assertNotIn('FINAL_RUNTIME_TRANSFER_KEY', kwargs['env'])
         with patch.dict(os.environ, self.env, clear=True), \
              patch.object(self.m, 'http_open', side_effect=[Response(json.dumps(artifact).encode()),
                  self.metadata()[1], self.metadata()[2]]) as opened, \
@@ -411,24 +399,24 @@ class Diagnostics(unittest.TestCase):
             fetched.assert_called_once()
 
     def test_lifecycle_same_attempt(self):
-        self.receive_case('final-signed-inputs-456-2')
+        self.receive_case('final-encrypted-inputs-456-2')
 
     def test_lifecycle_prior_prepare_attempt_recovery(self):
-        self.receive_case('final-signed-inputs-456-1')
+        self.receive_case('final-encrypted-inputs-456-1')
 
     def test_lifecycle_future_attempt_rejected_before_fetch(self):
         with patch.object(self.m, 'api_get') as metadata:
             with self.assertRaises(self.m.RuntimeFailure):
-                self.receive_case('final-signed-inputs-456-3')
+                self.receive_case('final-encrypted-inputs-456-3')
             metadata.assert_not_called()
 
     def test_lifecycle_noncanonical_or_foreign_name_rejected_before_fetch(self):
-        for name in ('final-signed-inputs-457-1', 'final-signed-inputs-456-01',
-                     'final-signed-inputs-456-0', 'final-signed-inputs-456-1/extra',
-                     'final-signed-inputs-456-1\n', ''):
+        for name in ('final-encrypted-inputs-457-1', 'final-encrypted-inputs-456-01',
+                     'final-encrypted-inputs-456-0', 'final-encrypted-inputs-456-1/extra',
+                     'final-encrypted-inputs-456-1\n', ''):
             with self.subTest(name=name):
                 self.env.update(GITHUB_RUN_ID='456', GITHUB_RUN_ATTEMPT='2',
-                    PREPARE_ARTIFACT_ID='789', PREPARE_ARTIFACT_NAME=name)
+                    PREPARE_ARTIFACT_ID='789', PREPARE_ARTIFACT_NAME=name, FINAL_RUNTIME_TRANSFER_KEY='12'*32)
                 with patch.dict(os.environ, self.env, clear=True), \
                      patch.object(self.m, 'api_get') as metadata, patch.object(self.m, 'run') as fetched:
                     with self.assertRaises(self.m.RuntimeFailure): self.m.receive(self.root/'unused')
@@ -436,7 +424,7 @@ class Diagnostics(unittest.TestCase):
                     fetched.assert_not_called()
 
     def test_lifecycle_prior_attempt_still_checks_id_run_head_and_name(self):
-        for changes in (dict(id=790), dict(name='final-signed-inputs-456-2'),
+        for changes in (dict(id=790), dict(name='final-encrypted-inputs-456-2'),
                         dict(expired=True), dict(workflow_run=dict(id=457, head_sha='b'*40)),
                         dict(workflow_run=dict(id=456, head_sha='d'*40))):
             with self.subTest(changes=changes):
@@ -445,15 +433,15 @@ class Diagnostics(unittest.TestCase):
                 for folder in ('imported', 'received'):
                     if (self.root/folder).exists(): shutil.rmtree(self.root/folder)
                 with self.assertRaises(self.m.RuntimeFailure):
-                    self.receive_case('final-signed-inputs-456-1', changes=changes)
+                    self.receive_case('final-encrypted-inputs-456-1', changes=changes)
                 self.assertFalse((self.root/'received').exists())
 
     def test_prepare_exports_producer_name_used_for_upload_and_receive(self):
-        workflow = (HERE.parent/'.github/workflows/verify-final-android-runtime.yml').read_text()
+        workflow = (HERE.parent/'.github/workflows/verify-private-android-runtime.yml').read_text()
         prepare, runtime = workflow.split('  prepare:',1)[1].split('  runtime:',1)
         self.assertIn('artifact_id: ${{ steps.signed_inputs.outputs.artifact-id }}', prepare)
         self.assertIn('artifact_name: ${{ steps.prepare_identity.outputs.artifact_name }}', prepare)
-        self.assertIn('artifact_name=final-signed-inputs-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}', prepare)
+        self.assertIn('artifact_name=final-encrypted-inputs-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}', prepare)
         self.assertIn('name: ${{ steps.prepare_identity.outputs.artifact_name }}', prepare)
         self.assertIn('PREPARE_ARTIFACT_NAME: ${{ needs.prepare.outputs.artifact_name }}', runtime)
 
@@ -469,14 +457,13 @@ class Diagnostics(unittest.TestCase):
         self.assertFalse((self.root/'assets/request.json').exists())
         sleep.assert_not_called()
 
-    def test_upload_lists_exact_five_sibling_files(self):
-        workflow = (HERE.parent/'.github/workflows/verify-final-android-runtime.yml').read_text()
+    def test_upload_allows_only_encrypted_payload(self):
+        workflow = (HERE.parent/'.github/workflows/verify-private-android-runtime.yml').read_text()
         transfer = workflow.split('        id: signed_inputs',1)[1].split('      - name:',1)[0]
-        paths = transfer.split('          path: |',1)[1].split('          if-no-files-found:',1)[0]
-        self.assertEqual({line.strip() for line in paths.splitlines() if line.strip()},
-            {'${{ runner.temp }}/final-assets/'+n for n in (*self.m.ASSETS.values(), 'request.json')})
+        self.assertIn('path: ${{ runner.temp }}/signed-inputs.gpg', transfer)
+        self.assertNotIn('final-assets', transfer)
+        self.assertNotIn('path: |', transfer)
         self.assertIn('retention-days: 1', transfer)
-
 
     def test_prior_attempt_rejects_all_different_original_inputs_and_extra_file(self):
         fields = ['release_id', 'expected_source_commit'] + [
@@ -494,7 +481,7 @@ class Diagnostics(unittest.TestCase):
                         changed[field] = '999' if field.endswith('_id') else 'd'*len(request[field])
                         (directory/'request.json').write_text(json.dumps(changed))
                 with self.assertRaises(self.m.RuntimeFailure):
-                    self.receive_case('final-signed-inputs-456-1', mutation=mutate)
+                    self.receive_case('final-encrypted-inputs-456-1', mutation=mutate)
 
     def test_prior_attempt_rejects_link_before_hashing(self):
         original = Path.lstat
@@ -504,7 +491,7 @@ class Diagnostics(unittest.TestCase):
             return original(p, *args, **kwargs)
         with patch.object(Path, 'lstat', link_info), patch.object(self.m, 'sha') as hashed:
             with self.assertRaises(self.m.RuntimeFailure):
-                self.receive_case('final-signed-inputs-456-1')
+                self.receive_case('final-encrypted-inputs-456-1')
             hashed.assert_not_called()
 
     def test_unredirected_auth_is_stripped_on_every_allowed_redirect(self):
@@ -534,3 +521,4 @@ class Diagnostics(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
