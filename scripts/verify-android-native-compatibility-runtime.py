@@ -8,14 +8,17 @@ import argparse
 from contextlib import contextmanager
 from enum import Enum
 import hashlib
+import importlib.util
 from http.client import IncompleteRead
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 import zipfile
@@ -29,6 +32,8 @@ ASSETS = {'solana': 'caption-studio-android.apk', 'play': 'caption-studio-play-u
           'aab': 'caption-studio-play-android.aab', 'receipt': 'source-signature-receipt.json'}
 ROOT = Path(__file__).resolve().parent.parent
 SERIAL = 'emulator-5554'
+TRANSFER_PREFIX = 'final-encrypted-inputs-'
+TRANSFER_FILE = 'signed-inputs.gpg'
 
 
 class Stage(str, Enum):
@@ -60,6 +65,8 @@ class Stage(str, Enum):
     TRANSFER = 'artifact_transfer'
     TRANSFER_METADATA = 'artifact_metadata'
     IMPORT = 'artifact_validation'
+    ENCRYPT = 'artifact_encryption'
+    DECRYPT = 'artifact_decryption'
 
 
 class Reason(str, Enum):
@@ -180,10 +187,10 @@ def sha(path):
     return h.hexdigest()
 
 
-def run(args, timeout=60, binary=False, stage=Stage.TOOL):
+def run(args, timeout=60, binary=False, stage=Stage.TOOL, env=None):
     try:
         result = subprocess.run([str(a) for a in args], check=True, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, timeout=timeout)
+                                stderr=subprocess.PIPE, timeout=timeout, env=env)
         return result.stdout if binary else result.stdout.decode('utf-8').replace('\r\n', '\n')
     except subprocess.CalledProcessError as error:
         raise RuntimeFailure(stage, Reason.TOOL_EXIT, exit_code=error.returncode) from None
@@ -245,12 +252,45 @@ def validate_import(directory, expected):
         return request
 
 
+def private_transfer():
+    spec = importlib.util.spec_from_file_location('runtime_private_transfer', ROOT/'scripts/runtime_private_transfer.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def transfer_key():
+    key = os.environ.get('FINAL_RUNTIME_TRANSFER_KEY', '')
+    require(re.fullmatch('[0-9a-f]{64}', key), 'Private runtime transfer key is not configured')
+    return key
+
+
+def transfer_context(request, producer_attempt):
+    run_id = os.environ.get('GITHUB_RUN_ID', '')
+    require(re.fullmatch('[1-9][0-9]*', run_id), 'Canonical run ID required')
+    require(re.fullmatch('[1-9][0-9]*', producer_attempt), 'Canonical producer attempt required')
+    return dict(repository=REPO, workflow_sha=os.environ['GITHUB_SHA'], run_id=run_id,
+                producer_attempt=producer_attempt, request=request)
+
+
+def seal_transfer(directory, envelope):
+    with operation(Stage.CONTEXT):
+        assert_context(os.environ)
+    with operation(Stage.ENCRYPT):
+        key = transfer_key()
+        request = workflow_request()
+        validate_import(directory, request)
+        context = transfer_context(request, os.environ.get('GITHUB_RUN_ATTEMPT', ''))
+        private_transfer().seal(directory, envelope, context, key, (*ASSETS.values(), 'request.json'))
+
+
 def receive(directory):
     with operation(Stage.CONTEXT):
         assert_context(os.environ)
         require(os.environ.get('GH_TOKEN'), 'Read-only artifact retrieval token required')
     expected = workflow_request()
     with operation(Stage.REQUEST):
+        key = transfer_key()
         run_id, attempt = os.environ.get('GITHUB_RUN_ID', ''), os.environ.get('GITHUB_RUN_ATTEMPT', '')
         artifact_id = os.environ.get('PREPARE_ARTIFACT_ID', '')
         require(all(re.fullmatch(r'[1-9][0-9]*', v) for v in (run_id, attempt, artifact_id)),
@@ -259,7 +299,7 @@ def receive(directory):
         # attempt. Trust only that job's exported name, then bind it to this run
         # and to the immutable ID/server metadata below.
         name = os.environ.get('PREPARE_ARTIFACT_NAME', '')
-        producer = re.fullmatch('final-signed-inputs-'+run_id+r'-([1-9][0-9]*)', name)
+        producer = re.fullmatch(TRANSFER_PREFIX+run_id+r'-([1-9][0-9]*)', name)
         require(producer and int(producer[1]) <= int(attempt),
                 'Canonical same-run prepare attempt must not be in the future')
     artifact = api_get('actions/artifacts/'+artifact_id, Stage.TRANSFER_METADATA)
@@ -270,14 +310,23 @@ def receive(directory):
                 artifact.get('workflow_run', {}).get('head_sha') == os.environ['GITHUB_SHA'],
                 'Artifact must be the immutable prepare output of this exact run')
     with operation(Stage.TRANSFER):
-        directory.mkdir()  # Exclusive destination; no old ready marker.
-        # Only same run + validated producer name, never an arbitrary source.
-        # Child output is captured; CLI failures retain exit code without
-        # guessing an HTTP status from potentially secret-bearing stderr.
-        run(['gh', 'run', 'download', run_id, '--repo', REPO, '--name', name,
-             '--dir', directory], timeout=600, stage=Stage.TRANSFER)
-    imported = validate_import(directory, expected)
-    validate_public_source(imported)
+        require(not directory.exists() and not directory.is_symlink(), 'Exclusive import destination required')
+        with tempfile.TemporaryDirectory(prefix='caption-private-transfer-', dir=directory.parent) as staging:
+            encrypted = Path(staging)
+            run(['gh', 'run', 'download', run_id, '--repo', REPO, '--name', name,
+                 '--dir', encrypted], timeout=600, stage=Stage.TRANSFER,
+                env={k: v for k, v in os.environ.items() if k != 'FINAL_RUNTIME_TRANSFER_KEY'})
+            require({p.name for p in encrypted.iterdir()} == {TRANSFER_FILE}, 'Only an encrypted input is permitted')
+            with operation(Stage.DECRYPT):
+                context = transfer_context(expected, producer[1])
+                private_transfer().unseal(encrypted/TRANSFER_FILE, directory, context, key,
+                                          (*ASSETS.values(), 'request.json'))
+    try:
+        imported = validate_import(directory, expected)
+        validate_public_source(imported)
+    except BaseException:
+        shutil.rmtree(directory)
+        raise
 
 
 def assert_context(env):
@@ -285,7 +334,7 @@ def assert_context(env):
                         GITHUB_REPOSITORY=REPO, GITHUB_REPOSITORY_OWNER='Hatsunama',
                         GITHUB_ACTOR='Hatsunama', GITHUB_TRIGGERING_ACTOR='Hatsunama',
                         GITHUB_REF='refs/heads/main',
-                        GITHUB_WORKFLOW_REF=REPO+'/.github/workflows/verify-final-android-runtime.yml@refs/heads/main').items():
+                        GITHUB_WORKFLOW_REF=REPO+'/.github/workflows/verify-private-android-runtime.yml@refs/heads/main').items():
         require(env.get(k) == value, 'Unauthorized runtime verification context: '+k)
 
 
@@ -449,7 +498,8 @@ def prepare_fixture_for_import(adb, tiny):
 
 def emulate(directory, evidence, api, arch, tools):
     assert_context(os.environ)
-    require(not os.environ.get('GH_TOKEN') and not os.environ.get('GITHUB_TOKEN'), 'Download token must not reach runtime step')
+    require(not any(os.environ.get(k) for k in ('GH_TOKEN', 'GITHUB_TOKEN', 'FINAL_RUNTIME_TRANSFER_KEY')),
+            'Download and transfer credentials must not reach runtime step')
     require((api, arch) in ((24, 'x86'), (25, 'x86_64'), (26, 'x86_64')), 'Unknown emulator matrix cell')
     validate_import(directory, workflow_request())
     request, receipt = verify_files(directory, tools)
@@ -576,23 +626,28 @@ def collect_emulator_failure(evidence):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('mode', choices=('download', 'receive', 'run'))
+    p.add_argument('mode', choices=('download', 'seal', 'receive', 'run'))
     p.add_argument('--directory', type=Path, required=True)
     p.add_argument('--evidence', type=Path); p.add_argument('--api', type=int)
     p.add_argument('--arch'); p.add_argument('--build-tools', type=Path)
+    p.add_argument('--envelope', type=Path)
     args = p.parse_args()
     try:
         with operation(Stage.REQUEST):
             require(args.evidence, 'Evidence required for both lifecycle modes')
         with operation(Stage.RUNTIME if args.mode == 'run' else Stage.DOWNLOAD):
             if args.mode == 'download': download(args.directory)
+            elif args.mode == 'seal':
+                with operation(Stage.ENCRYPT):
+                    require(args.envelope, 'Encrypted output required')
+                seal_transfer(args.directory, args.envelope)
             elif args.mode == 'receive': receive(args.directory)
             else:
                 require(args.build_tools, 'Build-tools required')
                 emulate(args.directory, args.evidence, args.api, args.arch, args.build_tools)
         return 0
     except RuntimeFailure as error:
-        if args.mode == 'run' and not os.environ.get('GH_TOKEN') and not os.environ.get('GITHUB_TOKEN'):
+        if args.mode == 'run' and not any(os.environ.get(k) for k in ('GH_TOKEN', 'GITHUB_TOKEN', 'FINAL_RUNTIME_TRANSFER_KEY')):
             try:
                 assert_context(os.environ)
                 collect_emulator_failure(args.evidence)
@@ -613,3 +668,4 @@ def main():
 
 if __name__ == '__main__':
     sys.exit(main())
+

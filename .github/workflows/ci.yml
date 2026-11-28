@@ -7,6 +7,11 @@ on:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
+      runtime_transfer_checks:
+        description: Run only key-free private-transfer harness checks (no app build or release)
+        required: false
+        default: false
+        type: boolean
       private_version:
         description: Optional private runtime-test version; does not publish a release
         required: false
@@ -28,7 +33,26 @@ env:
   CAPTION_STUDIO_EXPECTED_ANDROID_PACKAGE: com.xmilo_at_your_side.caption_studio
 
 jobs:
+  runtime_transfer_checks:
+    if: github.event_name == 'workflow_dispatch' && inputs.runtime_transfer_checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Test private transfer and complete affected runtime harness
+        run: |
+          python3 -B tests/runtime-private-transfer.test.py
+          python3 -B tests/runtime-transfer-integration.test.py
+          python3 -B tests/verify-android-native-compatibility.test.py
+          python3 -B tests/verify-android-native-compatibility-runtime.test.py
+          python3 -B tests/runtime-download-diagnostics.test.py
+          python3 -B tests/install-runtime-android-build-tools.test.py
+          python3 -B tests/runtime-file-verification.test.py
   verify:
+    if: github.event_name != 'workflow_dispatch' || !inputs.runtime_transfer_checks
     runs-on: ubuntu-24.04
     # Measured all-ABI source build:94min total,82min compiling; retain room for full release gates.
     timeout-minutes: 150
@@ -40,6 +64,8 @@ jobs:
           python3 -B tests/runtime-download-diagnostics.test.py
           python3 -B tests/install-runtime-android-build-tools.test.py
           python3 -B tests/runtime-file-verification.test.py
+          python3 -B tests/runtime-private-transfer.test.py
+          python3 -B tests/runtime-transfer-integration.test.py
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22.23.4
@@ -231,3 +257,4 @@ jobs:
             android/app/build/outputs/bundle/release/app-release.aab
           if-no-files-found: error
           retention-days: 14
+
